@@ -687,16 +687,26 @@ class TaskStore:
                 return None
             return dict(rec)
 
-    def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
-        """Transition a task to a terminal state. Idempotent."""
+    def complete(self, task_id: str, state: str, reply: str = "", *, soft: bool = False) -> Optional[dict]:
+        """Transition a task to a terminal state. Idempotent.
+
+        ``soft=True`` marks a terminal state that a genuinely late result may
+        still override (used for the _await_reply deadline: "no reply yet"
+        is not the same as "rejected/cancelled for real" — kanban
+        t_2e615393). A soft terminal state can be replaced exactly once by
+        any later ``complete()`` call; a non-soft terminal state is final.
+        """
         watchers: list[Future] = []
         with self._lock:
             rec = self._tasks.get(task_id)
-            if not rec or rec["state"] in TERMINAL_STATES:
+            if not rec:
+                return None
+            if rec["state"] in TERMINAL_STATES and not rec.get("soft_terminal"):
                 return None
             rec["state"] = state
             rec["reply"] = reply
             rec["completed_at"] = time.time()
+            rec["soft_terminal"] = soft
             watchers = self._watchers.pop(task_id, [])
             self._trim_locked()
             out = dict(rec)

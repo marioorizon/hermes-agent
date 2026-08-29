@@ -64,6 +64,9 @@ _ORPHAN_TIMEOUT = 300  # seconds before a pending task is considered orphaned
 _WATCHDOG_INTERVAL = 60  # seconds between orphaned task watchdog runs
 _MAX_BODY = 1_048_576  # 1MB max request body — prevents DoS via memory exhaustion
 _SSE_KEEPALIVE = 5  # seconds between SSE keepalive comments
+_TIMEOUT_REPLY = "[agent did not reply in time]"  # kanban t_2e615393: marks a
+# soft terminal state — a late real result may still override it (see
+# _finalize_task / _resolve_task).
 
 
 def _reply_timeout() -> float:
@@ -668,7 +671,30 @@ class A2AAdapter(BasePlatformAdapter):
             if entry and not entry[1].done():
                 entry[1].set_result((state, text))
                 return True
-        return False
+        # Late arrival: _await_reply already timed out, _finalize_task ran
+        # and popped this task_id from _pending — but that finalize only
+        # recorded a *soft* terminal state (timeout is not the same as a
+        # real rejection/cancellation). If the conversation loop finishes
+        # seconds later with a real result, apply it now so anyone polling
+        # tasks/get (e.g. windsor-mcp.js) sees the true outcome instead of
+        # FAILED forever (kanban t_2e615393).
+        return self._late_resolve(task_id, state, text)
+
+    def _late_resolve(self, task_id: str, state: str, text: str) -> bool:
+        reply = security.redact_outbound(text or "")
+        if state == protocol.STATE_COMPLETED:
+            stripped = reply.lstrip()
+            if stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
+                state = protocol.STATE_INPUT_REQUIRED
+                reply = stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
+        rec = self.tasks.complete(task_id, state, reply)
+        if not rec:
+            return False  # not soft-terminal (or unknown task) — nothing to correct
+        logger.info("A2A: late result for task %s arrived after reply-timeout; correcting to %s", task_id, state)
+        protocol.persist_message(rec.get("context_id", ""), "agent", reply, task_id)
+        security.audit("outbound", rec.get("peer", ""), task_id, reply)
+        self._send_push_notification(task_id, rec.get("context_id", ""), reply, state)
+        return True
 
     def _resolve_oldest_for_context(self, context_id: str, state: str, text: str) -> bool:
         with self._pending_lock:
@@ -678,6 +704,41 @@ class A2AAdapter(BasePlatformAdapter):
                     entry[1].set_result((state, text))
                     return True
         return False
+
+    def pending_summary(self) -> list[dict]:
+        """List still-outstanding inbound requests (task/context/peer).
+
+        Used by the interactive-session relay (kanban t_96340633) to decide
+        whether a bare SIM/NÃO from the human can be routed to a waiting A2A
+        approval — and, when there is more than one, to ask which instead of
+        guessing.
+        """
+        with self._pending_lock:
+            items = []
+            for task_id, (context_id, fut) in self._pending.items():
+                if fut.done():
+                    continue
+                rec = self.tasks.get(task_id)
+                items.append({
+                    "task_id": task_id,
+                    "context_id": context_id,
+                    "peer": (rec or {}).get("peer", ""),
+                })
+            return items
+
+    def resolve_single_pending(self, text: str) -> bool:
+        """Resolve the SOLE outstanding request with *text* as the reply.
+
+        No-op (returns False) unless exactly one request is genuinely
+        pending right now — ambiguity between concurrent approvals must
+        never be guessed at (owner decision 2026-08-22, kanban t_96340633).
+        """
+        with self._pending_lock:
+            live = [fut for _ctx, fut in self._pending.values() if not fut.done()]
+            if len(live) != 1:
+                return False
+            live[0].set_result((protocol.STATE_COMPLETED, text))
+            return True
 
     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
         agent = agent or self._agents[""]
@@ -895,7 +956,13 @@ class A2AAdapter(BasePlatformAdapter):
 
     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
         """Record the outcome of a dispatched task. Returns (state, reply) after
-        redaction and input-required detection."""
+        redaction and input-required detection.
+
+        The reply-timeout outcome (``_TIMEOUT_REPLY``) is recorded as a soft
+        terminal state: the conversation loop may still be running and could
+        finish correctly a few seconds later. See ``_resolve_task`` for how a
+        late real result overrides it (kanban t_2e615393).
+        """
         task_id = pending["task_id"]
         context_id = pending["context_id"]
         peer = pending["peer"]
@@ -921,7 +988,8 @@ class A2AAdapter(BasePlatformAdapter):
         else:
             protocol.metrics.tasks_failed += 1
 
-        self.tasks.complete(task_id, state, reply)
+        is_timeout = state == protocol.STATE_FAILED and reply == _TIMEOUT_REPLY
+        self.tasks.complete(task_id, state, reply, soft=is_timeout)
         self._send_push_notification(task_id, context_id, reply, state)
         return state, reply
 
@@ -939,14 +1007,14 @@ class A2AAdapter(BasePlatformAdapter):
                 return fut.result(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
             except FuturesTimeout:
                 if time.time() >= deadline:
-                    return (protocol.STATE_FAILED, "[agent did not reply in time]")
+                    return (protocol.STATE_FAILED, _TIMEOUT_REPLY)
                 if keepalive:
                     try:
                         keepalive()
                     except Exception:
                         return (protocol.STATE_FAILED, "[client disconnected]")
             except Exception:
-                return (protocol.STATE_FAILED, "[agent did not reply in time]")
+                return (protocol.STATE_FAILED, _TIMEOUT_REPLY)
 
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
         terminal, pending = self._prepare_task(params, peer, agent=agent)

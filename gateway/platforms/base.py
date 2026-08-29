@@ -167,6 +167,47 @@ def _reply_anchor_for_event(event) -> str | None:
     return getattr(event, "message_id", None)
 
 
+# ── A2A pending-approval relay helpers (kanban t_96340633) ─────────────
+# When the human sends a bare approval/denial word in the interactive session
+# (WhatsApp, Telegram, etc.) while an A2A peer has a pending approval request,
+# route it there instead of letting the LLM say "sem pergunta pendente".
+#
+# Word sets mirror windsor-mcp.js APPROVAL_YES_WORDS / APPROVAL_NO_WORDS
+# (fail-closed: anything not explicitly listed is treated as neither).
+_A2A_APPROVAL_YES_WORDS = frozenset({"sim", "yes", "ok", "aprovado", "aprovo"})
+_A2A_APPROVAL_NO_WORDS = frozenset({"não", "nao", "no"})
+_A2A_APPROVAL_WORDS = _A2A_APPROVAL_YES_WORDS | _A2A_APPROVAL_NO_WORDS
+
+
+def _is_bare_approval_word(text: str) -> tuple[bool, str | None]:
+    """Check if *text* is a short bare approval/denial word.
+
+    Returns ``(True, "yes"|"no")`` if the text is a single approval/denial
+    word (with optional markdown/punctuation noise), or ``(False, None)``
+    otherwise.  Designed to be conservative: multi-word sentences, questions,
+    and anything with more than ~30 characters are rejected.
+    """
+    if not text or len(text) > 30:
+        return False, None
+    stripped = (
+        text.strip()
+        .lower()
+        .replace("*", "")
+        .replace("_", "")
+        .replace("`", "")
+        .strip(".,!?:;\"'()[]{})")
+        .strip()
+    )
+    if not stripped or len(stripped) > 15:
+        return False, None
+    first_word = stripped.split()[0].strip(".,!?:;\"'()[]{})") if stripped.split() else ""
+    if first_word in _A2A_APPROVAL_YES_WORDS:
+        return True, "yes"
+    if first_word in _A2A_APPROVAL_NO_WORDS:
+        return True, "no"
+    return False, None
+
+
 def should_send_media_as_audio(platform, ext: str, is_voice: bool = False) -> bool:
     """Return True when a media file should use the platform's audio sender.
 
@@ -6042,6 +6083,90 @@ class BasePlatformAdapter(ABC):
 
         await self._drain_pending_after_session_command(session_key, command_guard)
 
+    # ── A2A pending-approval relay (kanban t_96340633) ─────────────────────
+    #
+    # When the human sends a bare approval/denial word ("SIM", "NÃO", etc.) in
+    # the interactive session (WhatsApp, Telegram, …) while an A2A peer has a
+    # pending synchronous approval request, route the reply there instead of
+    # letting the LLM say "sem pergunta pendente".
+    #
+    # Design (owner-approved approach 1):
+    #   - Find a sibling A2A adapter in the same gateway process.
+    #   - If exactly one request is pending → auto-resolve it.
+    #   - If more than one is pending → ask the human to disambiguate
+    #     (owner rule: never guess when multiple approvals are concurrent).
+    #   - If zero → fall through to normal handling (LLM decides).
+    #
+    # Fail-closed invariant: no approval/denial is ever inferred from ambiguous
+    # multi-word text; only explicit bare words matching the windsor-mcp.js
+    # lexicon are routed.
+
+    def _find_a2a_adapter(self):
+        """Find the A2A adapter in the same gateway process, if any."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return None
+        adapters = getattr(runner, "adapters", None)
+        if not adapters:
+            return None
+        # Lazy import to avoid circular import at module load.
+        try:
+            from plugins.platforms.a2a.adapter import A2AAdapter
+        except Exception:
+            return None
+        for adapter in adapters.values():
+            if isinstance(adapter, A2AAdapter):
+                return adapter
+        # Also check secondary profile adapters (multiplex mode).
+        for profile_map in getattr(runner, "_profile_adapters", {}).values():
+            for adapter in profile_map.values():
+                if isinstance(adapter, A2AAdapter):
+                    return adapter
+        return None
+
+    async def _maybe_relay_a2a_approval(self, event: MessageEvent) -> str | None:
+        """Attempt to relay a bare approval/denial to a pending A2A request.
+
+        Returns a confirmation/denial message string if handled, or None if
+        the message should continue through normal processing.
+        """
+        is_bare, intent = _is_bare_approval_word(event.text or "")
+        if not is_bare:
+            return None
+
+        a2a = self._find_a2a_adapter()
+        if a2a is None:
+            return None
+
+        pending = a2a.pending_summary()
+        if not pending:
+            # No A2A task waiting — fall through to normal LLM handling so it
+            # can say "sem pergunta pendente" or route the word as regular text.
+            return None
+
+        if len(pending) == 1:
+            task = pending[0]
+            reply_text = event.text.strip()
+            resolved = a2a.resolve_single_pending(reply_text)
+            if resolved:
+                action = "aprovado" if intent == "yes" else "negado"
+                logger.info(
+                    "[A2A relay] Resolved pending task %s (%s) with %s from interactive session",
+                    task["task_id"], task["context_id"], action,
+                )
+                return f"Aprovação {action} — encaminhei ao {task['peer']}."
+            # Future was already done (race) — fall through.
+            return None
+
+        # Multiple pending approvals — ask the human to disambiguate.
+        items = ", ".join(
+            f"{t['task_id']} ({t['context_id'][:8]}…)" for t in pending
+        )
+        return (
+            f"Tenho {len(pending)} pedidos de aprovação pendentes: {items}. "
+            "Responda com o ID específico ou uma frase curta descrevendo qual aprovar/negar."
+        )
+
     async def handle_message(self, event: MessageEvent) -> None:
         """
         Process an incoming message.
@@ -6091,6 +6216,29 @@ class BasePlatformAdapter(ABC):
         # this is the split-brain tail described in issue #11016.
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
+
+        # ── A2A pending-approval relay (kanban t_96340633) ────────────────
+        # Before the message reaches the LLM or gets queued, check if it's a
+        # bare approval/denial word (SIM, NÃO, …) that should resolve a
+        # pending A2A synchronous-approval request instead.  Fires for both
+        # active and idle sessions so the reply lands immediately regardless
+        # of whether the CEO agent is currently processing something else.
+        if not event.is_command() and event.allow_gateway_control:
+            try:
+                _relay_result = await self._maybe_relay_a2a_approval(event)
+            except Exception:
+                _relay_result = None
+            if _relay_result is not None:
+                _thread_meta = _thread_metadata_for_source(
+                    event.source, _reply_anchor_for_event(event)
+                )
+                await self._send_with_retry(
+                    chat_id=event.source.chat_id,
+                    content=_relay_result,
+                    reply_to=_reply_anchor_for_event(event),
+                    metadata=_mark_notify_metadata(_thread_meta),
+                )
+                return
 
         # Check if there's already an active handler for this session
         if session_key in self._active_sessions:

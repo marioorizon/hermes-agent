@@ -16,6 +16,7 @@ import json
 import os
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import Future
@@ -687,6 +688,82 @@ class TestReplyCapture:
             assert fut.result(timeout=0) == (protocol.STATE_COMPLETED, "real reply")
         finally:
             adapter._pop_pending("task-ok")
+
+
+class TestLateResultAfterReplyTimeout:
+    """Regression for kanban t_2e615393: a result that arrives after
+    _await_reply's deadline must not be silently dropped.
+
+    Sequence reproduced directly (no real sleeping): _await_reply times out
+    -> _finalize_task pops the pending entry and records FAILED/timeout ->
+    later, on_processing_complete (or send()) delivers the *real* outcome.
+    Before the fix, self.tasks stayed FAILED forever and _resolve_task
+    returned False. After the fix, the late result overrides the record.
+    """
+
+    def _make_pending(self, adapter, task_id="task-late", context_id="ctx-late"):
+        rec = adapter.tasks.create(task_id, context_id, "peer-x")
+        fut = adapter._add_pending(task_id, context_id)
+        return {
+            "task_id": task_id, "context_id": context_id, "peer": "peer-x",
+            "future": fut, "created_iso": rec["created_iso"], "started": time.time(),
+        }
+
+    def test_late_success_overrides_timeout_failure(self):
+        adapter = _bare_adapter()
+        pending = self._make_pending(adapter)
+
+        # Simulate _await_reply's deadline firing without the future ever
+        # resolving, then _finalize_task recording it.
+        state, reply = adapter._finalize_task(
+            pending, protocol.STATE_FAILED, "[agent did not reply in time]")
+        assert state == protocol.STATE_FAILED
+        assert adapter.tasks.get("task-late")["state"] == protocol.STATE_FAILED
+
+        # conversation_loop finishes seconds later with a real result.
+        ok = adapter._resolve_task("task-late", protocol.STATE_COMPLETED, "approved, done")
+        assert ok is True  # was False before the fix -> result silently lost
+
+        rec = adapter.tasks.get("task-late")
+        assert rec["state"] == protocol.STATE_COMPLETED
+        assert rec["reply"] == "approved, done"
+
+    def test_real_rejection_is_not_overridden_by_late_call(self):
+        """A genuine terminal state (not the timeout marker) stays final —
+        only the soft timeout state is eligible for a late correction."""
+        adapter = _bare_adapter()
+        pending = self._make_pending(adapter, task_id="task-rejected", context_id="ctx-rej")
+        adapter._finalize_task(pending, protocol.STATE_REJECTED, "anti-loop rejected")
+
+        ok = adapter._resolve_task("task-rejected", protocol.STATE_COMPLETED, "too late")
+        assert ok is False
+        assert adapter.tasks.get("task-rejected")["state"] == protocol.STATE_REJECTED
+
+    def test_late_result_via_on_processing_complete(self):
+        """End-to-end through the real hook the gateway calls."""
+        from gateway.platforms.base import (
+            ProcessingOutcome, MessageEvent, MessageType, SessionSource,
+        )
+        from gateway.config import Platform
+
+        adapter = _bare_adapter()
+        pending = self._make_pending(adapter, task_id="task-hook", context_id="ctx-hook")
+        adapter._finalize_task(pending, protocol.STATE_FAILED, "[agent did not reply in time]")
+
+        event = MessageEvent(
+            text="hi",
+            message_type=MessageType.TEXT,
+            source=SessionSource(platform=Platform.WHATSAPP, chat_id="1", chat_type="dm", user_id="1"),
+            message_id="task-hook",
+        )
+
+        async def run():
+            await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+        asyncio.run(run())
+        rec = adapter.tasks.get("task-hook")
+        assert rec is not None
+        assert rec["state"] == protocol.STATE_COMPLETED
 
 
 # --------------------------------------------------------------------------
