@@ -1460,6 +1460,113 @@ class TestMultiAgentRouting:
         assert adapter.tasks.get(terminal["id"])["state"] == protocol.STATE_COMPLETED
 
 
+class TestWindsorApprovalFastPath:
+    """kanban t_7db84846: Windsor.ai approval requests must bypass the LLM
+    conversation loop entirely and answer immediately with
+    TASK_STATE_INPUT_REQUIRED, even when the gateway loop/message handler
+    isn't wired up at all — proving no LLM turn is on the critical path.
+    """
+
+    def _windsor_text(self) -> str:
+        return (
+            "[Windsor.ai] Aprovação necessária para executar uma ação de escrita real "
+            "numa conta de anúncio:\nConnector: facebook\nAccount: acc-1\n"
+            "Action: pause\nParams: {}\nResponda SIM ou NÃO."
+        )
+
+    def test_fast_path_bypasses_llm_and_returns_input_required(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+        # No _loop, no _message_handler wired — if the fast-path fell through
+        # to the normal local-agent dispatch, this would hit the "Agent
+        # gateway not ready" branch and return STATE_FAILED instead.
+        assert adapter._loop is None
+        assert adapter._message_handler is None
+
+        text = self._windsor_text()
+        terminal, pending = adapter._prepare_task(
+            {"message": protocol.text_message(protocol.ROLE_USER, text)},
+            "windsor-peer",
+        )
+        assert pending is None
+        assert terminal["status"]["state"] == protocol.STATE_INPUT_REQUIRED
+        assert protocol.extract_text(terminal["status"]["message"]) == text
+        assert adapter.tasks.get(terminal["id"])["state"] == protocol.STATE_INPUT_REQUIRED
+
+    def test_fast_path_is_fast(self):
+        """<5s round trip (no retries/backoff on the critical path)."""
+        import time as _time
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+        text = self._windsor_text()
+        start = _time.monotonic()
+        terminal, _ = adapter._prepare_task(
+            {"message": protocol.text_message(protocol.ROLE_USER, text)},
+            "windsor-peer",
+        )
+        elapsed = _time.monotonic() - start
+        assert elapsed < 5.0
+        assert terminal["status"]["state"] == protocol.STATE_INPUT_REQUIRED
+
+    def test_non_windsor_text_is_not_fast_pathed(self):
+        """A message merely mentioning one marker (not both) must fall through
+        to normal handling — the detector requires both literal markers."""
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+        # Only one of the two required markers present.
+        terminal, pending = adapter._prepare_task(
+            {"message": protocol.text_message(protocol.ROLE_USER, "[Windsor.ai] just a status update")},
+            "peer-x",
+        )
+        # Falls through to the "gateway not ready" branch (no loop wired),
+        # not the fast-path's INPUT_REQUIRED.
+        assert pending is None
+        assert terminal["status"]["state"] == protocol.STATE_FAILED
+
+    def test_fast_path_relays_to_whatsapp_home(self, monkeypatch):
+        """The fast-path must push the message to the WhatsApp home channel,
+        not just answer the A2A caller — otherwise Mário never sees it."""
+        import asyncio as _asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig, Platform, HomeChannel
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+        loop = _asyncio.new_event_loop()
+        adapter._loop = loop
+        try:
+            whatsapp_adapter = SimpleNamespace(send=AsyncMock())
+            runner = SimpleNamespace(
+                adapters={Platform.WHATSAPP: whatsapp_adapter},
+                config=SimpleNamespace(
+                    get_home_channel=lambda p: HomeChannel(
+                        platform=Platform.WHATSAPP, chat_id="mario-chat", name="Mário",
+                    ) if p == Platform.WHATSAPP else None,
+                ),
+            )
+            adapter.gateway_runner = runner
+
+            text = self._windsor_text()
+            adapter._prepare_task(
+                {"message": protocol.text_message(protocol.ROLE_USER, text)},
+                "windsor-peer",
+            )
+
+            # The send() call was scheduled onto the loop via
+            # run_coroutine_threadsafe; pump the loop briefly to let it run.
+            loop.run_until_complete(_asyncio.sleep(0.05))
+            whatsapp_adapter.send.assert_called_once_with("mario-chat", text)
+        finally:
+            loop.close()
+
+
 class TestClientTenantAndDiscovery:
     def test_rpc_body_echoes_tenant_from_agent_card(self, monkeypatch):
         posted = {}

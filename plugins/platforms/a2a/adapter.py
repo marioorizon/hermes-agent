@@ -68,6 +68,17 @@ _TIMEOUT_REPLY = "[agent did not reply in time]"  # kanban t_2e615393: marks a
 # soft terminal state — a late real result may still override it (see
 # _finalize_task / _resolve_task).
 
+# kanban t_7db84846: Windsor.ai approval requests (windsor-mcp.js
+# buildApprovalMessage) must reach the human even when every cloud LLM
+# provider is exhausted — the approval gate itself must never depend on an
+# LLM being available. Detected by literal substring match (both markers
+# required) so it can never misfire on ordinary conversation text.
+_WINDSOR_APPROVAL_MARKERS = ("[Windsor.ai]", "Aprovação necessária")
+
+
+def _is_windsor_approval_text(text: str) -> bool:
+    return all(marker in (text or "") for marker in _WINDSOR_APPROVAL_MARKERS)
+
 
 def _reply_timeout() -> float:
     """Seconds to wait for the agent to answer an inbound task."""
@@ -798,6 +809,25 @@ class A2AAdapter(BasePlatformAdapter):
         rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
         self._register_inline_push(task_id, params, agent=agent)
 
+        # kanban t_7db84846 — Windsor.ai approval fast-path: bypass the LLM
+        # conversation loop entirely. This is the one message that MUST reach
+        # WhatsApp even when every cloud provider is exhausted (429/402) —
+        # relaying it as-is needs no reasoning. The SIM/NÃO reply from the
+        # human still goes through the normal flow (t_96340633's relay hook).
+        if _is_windsor_approval_text(text):
+            reply = text
+            self._relay_to_whatsapp_home(reply)
+            self.tasks.complete(task_id, protocol.STATE_INPUT_REQUIRED, reply)
+            protocol.persist_message(context_id, "agent", reply, task_id)
+            security.audit("outbound", peer, task_id, reply)
+            protocol.metrics.outbound_total += 1
+            protocol.metrics.tasks_completed += 1
+            self._send_push_notification(task_id, context_id, reply, protocol.STATE_INPUT_REQUIRED)
+            return protocol.build_task(
+                task_id, context_id, protocol.STATE_INPUT_REQUIRED, reply,
+                created_at=rec["created_iso"],
+            ), None
+
         if not agent.get("local", True):
             reply, state = self._forward_to_profile(agent, peer, context_id, framed)
             self.tasks.complete(task_id, state, reply)
@@ -1246,6 +1276,32 @@ class A2AAdapter(BasePlatformAdapter):
                 req_id, protocol.ERR_TASK_NOT_FOUND,
                 f"push config not found for task: {task_id}")
         return protocol.jsonrpc_result(req_id, {"deleted": True})
+
+    def _relay_to_whatsapp_home(self, text: str) -> None:
+        """Best-effort direct send to the WhatsApp home channel (fast-path only).
+
+        kanban t_7db84846: the Windsor approval fast-path answers the A2A
+        caller immediately without going through ``handle_message``/the LLM,
+        so nothing else pushes this text to the human — do it here,
+        directly, via the live WhatsApp adapter's ``send()``. Fire-and-forget
+        on the gateway loop: a delivery failure here must never block or
+        fail the A2A response, since the relay cronjob (t_e77823dd) is
+        already the documented fallback if this send doesn't land.
+        """
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None or self._loop is None:
+            return
+        try:
+            adapter = (getattr(runner, "adapters", None) or {}).get(Platform.WHATSAPP)
+            if adapter is None:
+                return
+            home = runner.config.get_home_channel(Platform.WHATSAPP)
+            chat_id = getattr(home, "chat_id", "") if home else ""
+            if not chat_id:
+                return
+            asyncio.run_coroutine_threadsafe(adapter.send(chat_id, text), self._loop)
+        except Exception:
+            logger.debug("A2A: Windsor fast-path WhatsApp relay failed", exc_info=True)
 
     def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
         """POST a v1.0 StreamResponse payload to the task's registered callback.
