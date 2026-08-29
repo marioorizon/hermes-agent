@@ -3155,6 +3155,110 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+class DuplicateWriteActionError(ValueError):
+    """Raised by ``create_task`` when a new task's body describes the same
+    ad-account write action (connector+account+action[+ad_id]) as another
+    still-open task on the board.
+
+    Root cause (2026-08-28 incident): a task requesting ``enable_ad`` on a
+    given ad_id was created twice ~3 minutes apart via two code paths that
+    don't see each other — ``hermes kanban create`` (CLI) and the
+    ``kanban_create`` tool (used by the CEO agent after a WhatsApp
+    approval). Both call :func:`create_task` directly, so this check lives
+    here rather than duplicated in each caller.
+
+    Deliberately narrow: only fires when BOTH tasks' title+body contain a
+    recognizable ``connector=``/``Connector:`` + ``account=``/``Account:``
+    + a known ad-write action keyword (``enable_ad``, ``pause_ad``, etc., or
+    ``windsor_execute_action(<action>)``). Generic tasks without this
+    pattern are never affected — see ``_extract_ad_write_signature``.
+    """
+
+    def __init__(self, existing_task_id: str, signature: tuple[str, str, str, str]):
+        self.existing_task_id = existing_task_id
+        self.signature = signature
+        connector, account, action, ad_id = signature
+        ad_part = f", ad_id={ad_id}" if ad_id else ""
+        super().__init__(
+            f"a task for the same write action already exists and is still open: "
+            f"{existing_task_id} (connector={connector}, account={account}, "
+            f"action={action}{ad_part}). Not creating a duplicate — comment on "
+            f"{existing_task_id} instead if more context is needed."
+        )
+
+
+# Known ad-account write-action verbs. Intentionally a small explicit list
+# rather than a generic "any_word_ad" pattern — false positives here block
+# legitimate task creation, so we only recognize verbs we've actually seen
+# used for state-changing ad operations.
+_AD_WRITE_ACTION_RE = re.compile(
+    r"\b(enable|disable|pause|resume|delete|activate|deactivate|update|create)_"
+    r"(ad|ads|campaign|adset|budget)\b",
+    re.IGNORECASE,
+)
+# ``windsor_execute_action(enable_ad)`` / ``windsor_execute_action('enable_ad')``
+_WINDSOR_ACTION_RE = re.compile(
+    r"windsor_execute_action\(\s*['\"]?([a-zA-Z_]+)['\"]?", re.IGNORECASE
+)
+_CONNECTOR_RE = re.compile(r"connector['\"]?\s*[:=]\s*['\"]?([\w.-]+)", re.IGNORECASE)
+_ACCOUNT_RE = re.compile(r"account['\"]?\s*[:=]\s*['\"]?([\w.-]+)", re.IGNORECASE)
+_AD_ID_RE = re.compile(r"ad_id['\"]?\s*[:=]\s*['\"]?([\w.-]+)", re.IGNORECASE)
+
+
+def _extract_ad_write_signature(text: Optional[str]) -> Optional[tuple[str, str, str, str]]:
+    """Best-effort extraction of (connector, account, action, ad_id) from a
+    task's title+body, for detecting duplicate ad-account write requests.
+
+    Returns None unless a write-action verb AND both ``connector`` and
+    ``account`` fields are present — this is deliberately conservative to
+    avoid false positives on ordinary tasks that merely mention an account
+    or a connector in passing. ``ad_id`` is optional (empty string if
+    absent); per the task spec, matching on connector+account+action alone
+    is an acceptable fallback when the body format doesn't include one.
+    """
+    if not text:
+        return None
+    action_match = _AD_WRITE_ACTION_RE.search(text) or _WINDSOR_ACTION_RE.search(text)
+    connector_match = _CONNECTOR_RE.search(text)
+    account_match = _ACCOUNT_RE.search(text)
+    if not (action_match and connector_match and account_match):
+        return None
+    action = (
+        action_match.group(0)
+        if action_match.re is _AD_WRITE_ACTION_RE
+        else action_match.group(1)
+    ).lower()
+    connector = connector_match.group(1).lower()
+    account = account_match.group(1)
+    ad_id_match = _AD_ID_RE.search(text)
+    ad_id = ad_id_match.group(1) if ad_id_match else ""
+    return (connector, account, action, ad_id)
+
+
+# Statuses considered "open" (not yet done/archived) for duplicate detection.
+_OPEN_TASK_STATUSES = ("todo", "ready", "running", "blocked", "review", "triage")
+
+
+def _find_duplicate_write_action_task(
+    conn: sqlite3.Connection, signature: tuple[str, str, str, str]
+) -> Optional[str]:
+    """Return the id of an open task whose title+body has the same ad-write
+    signature, or None. Scans open tasks rather than maintaining an index —
+    boards are small enough (hundreds, not millions of rows) that this is
+    cheap, and it keeps the check correct without a schema migration.
+    """
+    placeholders = ",".join("?" * len(_OPEN_TASK_STATUSES))
+    rows = conn.execute(
+        f"SELECT id, title, body FROM tasks WHERE status IN ({placeholders})",
+        _OPEN_TASK_STATUSES,
+    ).fetchall()
+    for row in rows:
+        other_sig = _extract_ad_write_signature(f"{row['title']}\n{row['body'] or ''}")
+        if other_sig == signature:
+            return row["id"]
+    return None
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -3407,6 +3511,18 @@ def create_task(
         ).fetchone()
         if row:
             return row["id"]
+
+    # Ad-account write-action duplicate check (2026-08-28 incident, see
+    # DuplicateWriteActionError docstring). Runs for every caller of
+    # create_task — both `hermes kanban create` (CLI) and the `kanban_create`
+    # tool go through here, so this is the one place both paths see each
+    # other. No-op (None) for the overwhelming majority of tasks that don't
+    # match the ad-write pattern.
+    ad_write_signature = _extract_ad_write_signature(f"{title}\n{body or ''}")
+    if ad_write_signature is not None:
+        dup_id = _find_duplicate_write_action_task(conn, ad_write_signature)
+        if dup_id is not None:
+            raise DuplicateWriteActionError(dup_id, ad_write_signature)
 
     now = int(time.time())
 
