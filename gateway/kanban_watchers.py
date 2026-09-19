@@ -125,6 +125,71 @@ def _release_singleton_lock(handle) -> None:
         pass
 
 
+def _fallback_dead_tui_subscriptions(
+    runner: Any,
+    kb: Any,
+    conn: sqlite3.Connection,
+    subs: list[dict],
+    active_platforms: set[str],
+    notifier_profile: str,
+) -> None:
+    """Move terminal root tasks off a TUI session no longer alive.
+
+    TUI has no gateway adapter. A detached autonomous TUI session otherwise
+    leaves its sole notification route orphaned forever. Active TUI sessions
+    retain their route and receive no duplicate home-channel notification.
+    """
+    try:
+        from hermes_cli.active_sessions import active_session_registry_snapshot
+
+        live_tui_ids = {
+            str(row.get("session_id") or "")
+            for row in active_session_registry_snapshot()
+            if str(row.get("surface") or "").lower() in {"tui", "desktop"}
+        }
+    except Exception:
+        # Failure to inspect liveness must preserve the original route.
+        return
+
+    for sub in subs:
+        if (sub.get("platform") or "").lower() != "tui":
+            continue
+        if str(sub.get("chat_id") or "") in live_tui_ids:
+            continue
+        task = kb.get_task(conn, sub["task_id"])
+        if not task or task.status not in {"done", "blocked", "triage", "review"}:
+            continue
+        owner = str(sub.get("notifier_profile") or notifier_profile or "default")
+        # Profile ownership matters: never route a secondary profile's result
+        # through a different profile's home channel.
+        if owner != notifier_profile:
+            continue
+        for platform in active_platforms:
+            try:
+                from gateway.config import Platform
+
+                home = runner.config.get_home_channel(Platform(platform))
+            except (ValueError, AttributeError):
+                continue
+            if not home or not getattr(home, "chat_id", None):
+                continue
+            if kb.replace_tui_notify_sub_with_home(
+                conn,
+                task_id=sub["task_id"],
+                tui_chat_id=str(sub["chat_id"]),
+                notifier_profile=owner,
+                platform=platform,
+                chat_id=str(home.chat_id),
+                thread_id=getattr(home, "thread_id", None),
+                user_id=getattr(home, "user_id", None),
+            ):
+                logger.info(
+                    "kanban notifier: moved dead TUI route for %s to %s home channel",
+                    sub["task_id"], platform,
+                )
+            break
+
+
 def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
     """Return the tenant scope (Slack workspace) a subscription's wake keys to.
 
@@ -414,6 +479,16 @@ class GatewayKanbanWatchersMixin:
                             )
                             if not subs:
                                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
+                            _fallback_dead_tui_subscriptions(
+                                self, _kb, conn, subs, active_platforms, notifier_profile,
+                            )
+                            # Fallback may replace a TUI row with a gateway row.
+                            # Re-read before claiming so this same tick delivers it.
+                            subs = _kb.list_notify_subs(
+                                conn,
+                                notifier_profiles=notifier_profiles,
+                                include_unowned=include_unowned,
+                            )
                             for sub in subs:
                                 try:
                                     owner_profile = sub.get("notifier_profile") or None

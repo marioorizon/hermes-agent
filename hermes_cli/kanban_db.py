@@ -11632,6 +11632,72 @@ def add_notify_sub(
             )
 
 
+def replace_tui_notify_sub_with_home(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    tui_chat_id: str,
+    notifier_profile: Optional[str],
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> bool:
+    """Atomically replace a dead root-TUI route with a profile home route.
+
+    The destination inherits the TUI cursor instead of starting caught up, so
+    the terminal event that triggered fallback is delivered exactly once.
+    """
+    with write_txn(conn):
+        sub = conn.execute(
+            """
+            SELECT * FROM kanban_notify_subs
+             WHERE task_id = ? AND platform = 'tui' AND chat_id = ?
+            """,
+            (task_id, tui_chat_id),
+        ).fetchone()
+        if sub is None:
+            return False
+        root = conn.execute(
+            "SELECT 1 FROM task_links WHERE child_id = ? LIMIT 1", (task_id,)
+        ).fetchone()
+        sub_count = conn.execute(
+            "SELECT COUNT(*) AS count FROM kanban_notify_subs WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        if root is not None or int(sub_count["count"] or 0) != 1:
+            return False
+        old_cursor = int(sub["last_event_id"] or 0)
+        target = conn.execute(
+            """
+            SELECT last_event_id FROM kanban_notify_subs
+             WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
+            """,
+            (task_id, platform, chat_id, thread_id or ""),
+        ).fetchone()
+        cursor = min(old_cursor, int(target["last_event_id"] or 0)) if target else old_cursor
+        conn.execute(
+            """
+            INSERT INTO kanban_notify_subs
+                (task_id, platform, chat_id, thread_id, user_id, chat_type,
+                 notifier_profile, delivery_mode, created_at, last_event_id)
+            VALUES (?, ?, ?, ?, ?, 'dm', ?, 'notify', ?, ?)
+            ON CONFLICT(task_id, platform, chat_id, thread_id) DO UPDATE SET
+                last_event_id = excluded.last_event_id
+            """,
+            (
+                task_id, platform, chat_id, thread_id or "", user_id,
+                notifier_profile, int(time.time()), cursor,
+            ),
+        )
+        conn.execute(
+            "DELETE FROM kanban_notify_subs WHERE task_id = ? AND platform = 'tui' "
+            "AND chat_id = ?",
+            (task_id, tui_chat_id),
+        )
+        return True
+
+
 def _notify_profile_filter(
     notifier_profiles: Optional[Iterable[str]],
     *,
