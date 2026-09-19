@@ -54,3 +54,28 @@ def _suppress_concurrent_hermes_gate(request, monkeypatch):
         lambda *_a, **_k: [],
         raising=False,
     )
+
+
+@pytest.fixture(autouse=True)
+def _reset_recent_worker_exits():
+    """Clear ``kanban_db._recent_worker_exits`` before and after every test.
+
+    That dict is a process-global ``pid -> (raw_status, reaped_at)`` registry
+    (kanban_db.py, used by ``_record_worker_exit``/``_classify_worker_exit``
+    for crash/rate-limit classification). Tests exercising worker-lifecycle
+    hooks record entries under small, deterministic fake pids (e.g.
+    ``pid = 70000 + i`` in test_kanban_db.py's rate-limit test) — real pytest
+    processes reuse those same small numbers across unrelated test *files*
+    within one run. Without a reset, a stale entry left by an earlier test
+    corrupts ``_classify_worker_exit`` for a later, unrelated test using an
+    overlapping fake pid (root cause of 15 kanban tests failing only when
+    the suite runs together — each passes in isolation).
+
+    Runs both before (clean baseline; import order can leave test-time
+    residue) and after (don't leak into whatever runs next).
+    """
+    from hermes_cli import kanban_db as _kb
+
+    _kb._recent_worker_exits.clear()
+    yield
+    _kb._recent_worker_exits.clear()
